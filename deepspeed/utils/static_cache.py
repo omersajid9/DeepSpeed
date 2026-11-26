@@ -205,16 +205,41 @@ class DeepSpeedStaticLayer:
                 self._write_position = self._write_position.index_select(0, beam_idx.to(self._write_position.device))
 
 
-class DSStaticGDNSlot:
-    """Pass-through cache slot for hybrid models' linear-attention layers.
+def hybrid_gdn_state_shapes(text_config, batch_size: int):
+    """Conv/recurrent pool shapes (batch included) for a hybrid config's GDN layers.
 
-    HF's ``LinearAttentionLayer`` is already cudagraph-safe by construction:
-    static shapes, ``mark_static_address`` buffers, and in-place ``copy_``
-    state updates (its own comments say "to preserve the static address for
-    cudagraphs"). Duplicating that state management here would only drift;
-    the graph path therefore binds and reuses the prefill cache's slot
-    object directly - zero copies, and decode-time updates land in the very
-    buffers the captured graph reads."""
+    Mirrors the state layout of transformers' GDN cache: the conv state keeps
+    the last ``kernel`` columns of the concatenated q|k|v projection, the
+    recurrent state one key/value matrix per value head. The static cache's
+    pooled slots and the paged hybrid cache size their pools from this.
+    """
+    num_v_heads = int(getattr(text_config, "linear_num_value_heads"))
+    num_k_heads = int(getattr(text_config, "linear_num_key_heads"))
+    head_k = int(getattr(text_config, "linear_key_head_dim"))
+    head_v = int(getattr(text_config, "linear_value_head_dim"))
+    kernel = int(getattr(text_config, "linear_conv_kernel_dim"))
+    conv_dim = 2 * num_k_heads * head_k + num_v_heads * head_v
+    return (batch_size, conv_dim, kernel), (batch_size, num_v_heads, head_k, head_v)
+
+
+class DSStaticGDNSlot:
+    """Cache slot for hybrid models' linear-attention layers.
+
+    Two ownership modes:
+
+    *bound* (non-continuous paths): the slot adopts the prefill cache's HF
+    ``LinearAttentionLayer`` by reference. HF's buffers are cudagraph-safe by
+    construction: static shapes, ``mark_static_address`` buffers, and in-place
+    ``copy_`` state updates (its own comments say "to preserve the static
+    address for cudagraphs"). Duplicating that state management here would
+    only drift, so the slot forwards the HF API verbatim - zero copies, and
+    decode-time updates land in the very buffers the prefill filled.
+
+    *pooled* (continuous batching): the slot owns one full-batch pool of
+    conv/recurrent state, one row per cache row. The model's in-place decode
+    updates land on the pool's active prefix, prefills copy each admitted
+    row's state out of the prefill cache, and ``compact``/``reset`` keep the
+    pool rows aligned with the KV rows."""
 
     is_compileable = True
     supports_early_init = False
@@ -223,6 +248,10 @@ class DSStaticGDNSlot:
         self._slot = None
         self.max_cache_len = max_cache_len
         self._write_position: torch.Tensor | None = None
+        # Pooled (continuous-batching) ownership; populated by adopt_gdn_pool.
+        self._owns_pool = False
+        self._pool_batch_size = 0
+        self._active_width = 0
 
     def bind(self, hf_slot) -> None:
         """Adopt a prefill cache's linear-attention slot (by reference)."""
@@ -237,6 +266,106 @@ class DSStaticGDNSlot:
             raise AttributeError(f"DSStaticGDNSlot not bound: {name}")
         return getattr(slot, name)
 
+    def adopt_gdn_pool(self, conv_shape, rec_shape, device, dtype) -> None:
+        """Allocate the per-row conv/recurrent state pool this slot owns.
+
+        Shapes come from ``hybrid_gdn_state_shapes`` and already carry the
+        batch dimension. The pool starts zeroed and no row is considered to
+        hold state until a prefill copies its state in; the active width
+        starts at the full batch and continuous decode narrows it to the rows
+        that are running. Idempotent.
+        """
+        if self._owns_pool:
+            return
+        self._pool_conv = torch.zeros(conv_shape, dtype=dtype, device=device)
+        self._pool_rec = torch.zeros(rec_shape, dtype=dtype, device=device) if rec_shape is not None else None
+        # Decode kernels update the pools in place under graph capture; the
+        # addresses must stay fixed for the captured graph's lifetime.
+        torch._dynamo.mark_static_address(self._pool_conv)
+        if self._pool_rec is not None:
+            torch._dynamo.mark_static_address(self._pool_rec)
+        self._owns_pool = True
+        self._pool_batch_size = conv_shape[0]
+        self._active_width = conv_shape[0]
+        self.has_previous_state = {0: False}
+        # Pooled state is always the live decode state: the model's GDN layers
+        # must take the fused per-token update path, never record every step's
+        # state, so the layer-level flag stays False.
+        self.record_past = False
+
+    def copy_state_from(self, hf_slot, source_row: int, target_row: int) -> None:
+        """Move one row's prefilled conv/recurrent state into the pool."""
+        if not self._owns_pool:
+            raise ValueError("GDN state pools must be adopted before copying rows")
+        self._pool_conv[target_row].copy_(hf_slot.conv_states[0][source_row])
+        recurrent = hf_slot.recurrent_states[0]
+        if recurrent is not None and self._pool_rec is not None:
+            self._pool_rec[target_row].copy_(recurrent[source_row])
+        self.has_previous_state[0] = True
+
+    def compact_rows(self, active_indices: torch.Tensor) -> None:
+        """Move the pool rows the way the KV rows are compacted."""
+        if not self._owns_pool:
+            return
+        count = active_indices.numel()
+        identity = torch.arange(count, device=active_indices.device, dtype=active_indices.dtype)
+        if count and not torch.equal(active_indices, identity):
+            for states in (self._pool_conv, self._pool_rec):
+                if states is not None:
+                    states[:count].copy_(states.index_select(0, active_indices).clone())
+        if count < self._pool_batch_size:
+            for states in (self._pool_conv, self._pool_rec):
+                if states is not None:
+                    states[count:].zero_()
+
+    def set_active_width(self, width: int) -> None:
+        """Decode forwards read and write pool rows [0, width)."""
+        self._active_width = width
+
+    def active_width(self) -> int:
+        return self._active_width
+
+    @property
+    def is_initialized(self):
+        # The capture warmup probe skips already-allocated buffers; a pooled
+        # slot counts as initialized once its pool exists, a bound slot keeps
+        # the HF slot's own view.
+        if self._owns_pool:
+            return True
+        slot = self._slot
+        return bool(getattr(slot, "is_initialized", False)) if slot is not None else False
+
+    @property
+    def conv_states(self):
+        # Pooled mode serves the active prefix so the model's in-place decode
+        # updates land on the active pool rows only; bound mode forwards the
+        # HF slot's own dict.
+        if self._owns_pool:
+            return {0: self._pool_conv[:self._active_width]}
+        slot = object.__getattribute__(self, "_slot")
+        if slot is None:
+            raise AttributeError("DSStaticGDNSlot not bound: conv_states")
+        return slot.conv_states
+
+    @property
+    def recurrent_states(self):
+        if self._owns_pool:
+            return {0: self._pool_rec[:self._active_width] if self._pool_rec is not None else None}
+        slot = object.__getattribute__(self, "_slot")
+        if slot is None:
+            raise AttributeError("DSStaticGDNSlot not bound: recurrent_states")
+        return slot.recurrent_states
+
+    def memory_bytes(self) -> int:
+        if self._owns_pool:
+            total = self._pool_conv.nbytes
+            if self._pool_rec is not None:
+                total += self._pool_rec.nbytes
+            return total
+        # Bound mode: the state tensors belong to the prefill cache's slot,
+        # which already accounts for them.
+        return 0
+
     def set_write_position(self, pos: torch.Tensor):
         self._write_position = pos  # tracked for symmetry; GDN state is position-free
 
@@ -246,11 +375,21 @@ class DSStaticGDNSlot:
     def get_max_cache_shape(self) -> int:
         return 0
 
+    def get_query_offset(self) -> int:
+        # GDN state is position-free; the cache redirects shared-mask queries
+        # to the first attention slot, this keeps direct layer queries safe.
+        return 0
+
     def get_mask_sizes(self, query_length: int) -> tuple[int, int]:
         return query_length, 0
 
     def reset(self) -> None:
-        if self._slot is not None:
+        if self._owns_pool:
+            self._pool_conv.zero_()
+            if self._pool_rec is not None:
+                self._pool_rec.zero_()
+            self.has_previous_state[0] = False
+        elif self._slot is not None:
             self._slot.reset()
 
 
@@ -304,6 +443,7 @@ class DeepSpeedStaticCache:
         ]
         self._max_cache_len = max_cache_len
         self._write_position: torch.Tensor | None = None
+        self._has_gdn_layers = any(isinstance(layer, DSStaticGDNSlot) for layer in self._layers)
 
         if dtype is not None and device is not None and batch_size > 0:
             num_heads = getattr(text_config, "num_key_value_heads", getattr(text_config, "num_attention_heads", 1))
@@ -316,6 +456,41 @@ class DeepSpeedStaticCache:
     def layers(self):
         return self._layers
 
+    @property
+    def has_gdn_layers(self) -> bool:
+        """Continuous batching scatters and compacts GDN state rows and feeds
+        the model a per-type attention mask; the CB loops branch on this."""
+        return self._has_gdn_layers
+
+    def adopt_gdn_pools(self, batch_size: int, device, dtype) -> None:
+        """Give every linear-attention slot its own full-batch state pool.
+
+        Continuous batching keeps one conv/recurrent state per cache row, so
+        each slot owns a pool instead of forwarding the prefill cache's single
+        slot. Pool shapes come from the model config, so the pools exist as
+        soon as the decode cache does: the graph path captures and the eager
+        path decodes against them, and prefills only copy rows in. No-op for
+        caches without linear-attention layers.
+        """
+        if not self._has_gdn_layers:
+            return
+        text_config = getattr(self.config, "text_config", self.config)
+        conv_shape, rec_shape = hybrid_gdn_state_shapes(text_config, batch_size)
+        for layer in self._layers:
+            if isinstance(layer, DSStaticGDNSlot):
+                layer.adopt_gdn_pool(conv_shape, rec_shape, device, dtype)
+
+    def set_active_width(self, width: int) -> None:
+        """Select the GDN pool rows the next decode forward reads and writes.
+
+        Continuous batching calls this with the active row count (eager path)
+        or the full batch (captured path). No-op for caches without
+        linear-attention layers.
+        """
+        for layer in self._layers:
+            if isinstance(layer, DSStaticGDNSlot):
+                layer.set_active_width(width)
+
     def memory_bytes(self) -> int:
         """Return the bytes held by the layers' cache tensors."""
         return sum(layer.memory_bytes() for layer in self._layers)
@@ -323,10 +498,10 @@ class DeepSpeedStaticCache:
     def set_write_position(self, pos: torch.Tensor):
         """Set the write position shared by all layers.
 
-        Must be called before each graph replay. A scalar tensor preserves the
-        fixed-batch path; a vector supplies one decode position per cache row.
-        The tensor is stored by reference so subsequent in-place updates are
-        immediately visible to all layers.
+        A scalar tensor preserves the fixed-batch path; a vector supplies one decode
+        position per cache row. The tensor is stored by reference, so the caller's
+        in-place updates are immediately visible to every layer and to a captured
+        graph, which holds the tensor's address and reads its current value on replay.
         """
         self._write_position = pos
         for layer in self._layers:
@@ -336,14 +511,15 @@ class DeepSpeedStaticCache:
         """Compact active rows after requests retire from a batch."""
         if not isinstance(active_indices, torch.Tensor) or active_indices.dim() != 1:
             raise ValueError("active_indices must be a 1-D tensor")
-        # Hybrid caches mix KV layers with pass-through GDN slots; the GDN
-        # slots keep no per-row KV rows (their state is position-free and
-        # managed by HF), so compaction only touches the KV layers.
+        # Hybrid caches mix KV layers with GDN state pools; the pools keep
+        # their rows aligned with the KV rows, so both compact together.
         kv_layers = [layer for layer in self._layers if not isinstance(layer, DSStaticGDNSlot)]
-        if not kv_layers:
+        gdn_layers = [layer for layer in self._layers if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool]
+        if not kv_layers and not gdn_layers:
             return
-        max_batch_size = kv_layers[0].max_batch_size
-        active_indices = active_indices.to(device=kv_layers[0].keys.device, dtype=torch.long)
+        max_batch_size = kv_layers[0].max_batch_size if kv_layers else gdn_layers[0]._pool_batch_size
+        device = kv_layers[0].keys.device if kv_layers else gdn_layers[0]._pool_conv.device
+        active_indices = active_indices.to(device=device, dtype=torch.long)
         if active_indices.numel() > max_batch_size:
             raise ValueError("active_indices exceeds the cache batch size")
         if active_indices.numel() and ((active_indices < 0).any() or (active_indices >= max_batch_size).any()):
@@ -352,6 +528,8 @@ class DeepSpeedStaticCache:
             raise ValueError("active_indices must not contain duplicates")
         for layer in kv_layers:
             layer._compact_rows(active_indices)
+        for layer in gdn_layers:
+            layer.compact_rows(active_indices)
         if self._write_position is not None and self._write_position.dim() == 1:
             positions = self._write_position
             if positions.numel() != max_batch_size:
@@ -370,6 +548,10 @@ class DeepSpeedStaticCache:
         if count == 0:
             return
         for layer in self._layers:
+            # GDN state carries no positions, so trimming KV columns leaves
+            # it untouched.
+            if isinstance(layer, DSStaticGDNSlot):
+                continue
             layer._trim_left(count)
 
     def update(
@@ -428,25 +610,63 @@ class DeepSpeedStaticCache:
         return length
 
     def update_recurrent_state(self, recurrent_state, layer_idx: int = 0, state_idx: int = 0):
-        return self._layers[layer_idx].update_recurrent_state(recurrent_state, state_idx=state_idx)
+        layer = self._layers[layer_idx]
+        if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool:
+            states = layer._pool_rec
+            if states is not None:
+                states[:layer.active_width()].copy_(recurrent_state)
+            layer.has_previous_state[0] = True
+            return recurrent_state
+        return layer.update_recurrent_state(recurrent_state, state_idx=state_idx)
 
     def update_conv_state(self, conv_state, layer_idx: int = 0, **kwargs):
-        return self._layers[layer_idx].update_conv_state(conv_state, state_idx=0, **kwargs)
+        layer = self._layers[layer_idx]
+        if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool:
+            # Mirrors HF's protocol: return state-plus-window for the conv (a
+            # fresh row returns the window alone), and store the last kernel
+            # columns - left-padded when the window is shorter than the kernel.
+            states = layer._pool_conv
+            width = layer.active_width()
+            kernel = states.shape[-1]
+            full = torch.cat([states[:width], conv_state], dim=-1) if layer.has_previous_state[0] else conv_state
+            tail = full[..., -kernel:]
+            if tail.shape[-1] < kernel:
+                tail = torch.nn.functional.pad(tail, (kernel - tail.shape[-1], 0))
+            states[:width].copy_(tail)
+            layer.has_previous_state[0] = True
+            return full
+        return layer.update_conv_state(conv_state, state_idx=0, **kwargs)
 
     def get_conv_state(self, layer_idx: int, state_idx: int = 0):
         """HF >= 5.19 GDN cache protocol bridge: the native (non-segKI)
         forward fetches conv/recurrent state through these top-level
         entries; pre-5.19 builds poke layer attributes directly, which the
-        slot's attribute forwarding already serves."""
+        slot's attribute forwarding already serves. Pooled slots answer with
+        the active prefix of their state pool, a view whose in-place decode
+        updates land on the active pool rows only."""
         layer = self._layers[layer_idx]
+        if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool:
+            if not layer.has_previous_state[state_idx]:
+                return None
+            return layer._pool_conv[:layer.active_width()]
         return layer.conv_states[state_idx]
 
     def get_recurrent_state(self, layer_idx: int, state_idx: int = 0):
         layer = self._layers[layer_idx]
+        if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool:
+            if not layer.has_previous_state[state_idx]:
+                return None
+            states = layer._pool_rec
+            return None if states is None else states[:layer.active_width()]
         return layer.recurrent_states[state_idx]
 
     def is_recording_past(self, layer_idx: int, state_idx: int = 0) -> bool:
         layer = self._layers[layer_idx]
+        if isinstance(layer, DSStaticGDNSlot) and layer._owns_pool:
+            # Pooled state is always the live decode state; recording every
+            # step would push the model's GDN layers off the fused per-token
+            # decode path.
+            return False
         return layer.is_recording_past(state_idx) if hasattr(layer, "is_recording_past") else False
 
     def has_previous_state(self, layer_idx: int = 0, state_idx: int = 0) -> bool:
@@ -462,11 +682,24 @@ class DeepSpeedStaticCache:
     def get_max_cache_shape(self, layer_idx: int = 0) -> int:
         if layer_idx >= len(self._layers):
             return self._max_cache_len
+        # As in get_mask_sizes(): mask builders sample shared spans with the
+        # default layer_idx, which on hybrid models may land on a
+        # linear-attention slot that has no cache shape of its own.
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+            first = self._first_attention_idx()
+            if first is None:
+                return self._max_cache_len
+            layer_idx = first
         return self._layers[layer_idx].get_max_cache_shape()
 
     def get_query_offset(self, layer_idx: int = 0) -> int | torch.Tensor:
         if layer_idx >= len(self._layers):
             return 0
+        if isinstance(self._layers[layer_idx], DSStaticGDNSlot):
+            first = self._first_attention_idx()
+            if first is None:
+                return 0
+            layer_idx = first
         offset = self._layers[layer_idx].get_query_offset()
         if isinstance(offset, torch.Tensor) and offset.dim() == 1:
             # As with get_seq_length(), per-row masks handle validity below this shared frontier.

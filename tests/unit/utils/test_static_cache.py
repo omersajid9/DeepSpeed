@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from deepspeed.accelerator import get_accelerator
-from deepspeed.utils.static_cache import DeepSpeedStaticCache, DeepSpeedStaticLayer
+from deepspeed.utils.static_cache import DeepSpeedStaticCache, DeepSpeedStaticLayer, hybrid_gdn_state_shapes
 
 
 @pytest.mark.parametrize("position, expected", [(None, 0), (0, 0), (3, 3), ([1, 3, -1], 3)])
@@ -266,3 +266,224 @@ def test_static_layer_accepts_values_in_a_different_dtype_than_keys(per_row_deco
     else:
         assert torch.equal(cached_values[:, :, :seq_len, :], values.float())
         assert torch.equal(cached_keys[:, :, :seq_len, :], keys)
+
+
+# -- GDN state pool (continuous batching for hybrid models) ---------------
+
+
+def _hybrid_config():
+    return type(
+        "Config", (), {
+            "num_hidden_layers": 2,
+            "num_attention_heads": 1,
+            "hidden_size": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_value_heads": 2,
+            "linear_num_key_heads": 1,
+            "linear_key_head_dim": 3,
+            "linear_value_head_dim": 4,
+            "linear_conv_kernel_dim": 4,
+        })()
+
+
+def _fake_hf_gdn_slot(n_rows):
+    """A prefill cache's linear-attention slot after one prefill: per-row
+    conv/recurrent states plus the HF has_previous_state flag."""
+    from types import SimpleNamespace
+
+    conv_shape, rec_shape = hybrid_gdn_state_shapes(_hybrid_config(), n_rows)
+    conv = torch.arange(torch.tensor(conv_shape).prod(), dtype=torch.float32).reshape(conv_shape)
+    rec = torch.arange(torch.tensor(rec_shape).prod(), dtype=torch.float32).reshape(rec_shape)
+    return SimpleNamespace(conv_states={0: conv}, recurrent_states={0: rec}, has_previous_state={0: True})
+
+
+def _hybrid_cache(batch_size=1, max_cache_len=4):
+    cache = DeepSpeedStaticCache(_hybrid_config(),
+                                 batch_size=batch_size,
+                                 max_cache_len=max_cache_len,
+                                 device="cpu",
+                                 dtype=torch.float32)
+    return cache
+
+
+def test_gdn_pool_adopts_config_shapes_and_stays_zeroed():
+    cache = _hybrid_cache()
+    assert cache.has_gdn_layers
+    cache.adopt_gdn_pools(4, "cpu", torch.float32)
+    cache.adopt_gdn_pools(4, "cpu", torch.float32)  # idempotent
+    slot = cache.layers[0]
+
+    conv_shape, rec_shape = hybrid_gdn_state_shapes(_hybrid_config(), 4)
+    assert tuple(slot.conv_states[0].shape) == conv_shape
+    assert tuple(slot.recurrent_states[0].shape) == rec_shape
+    assert slot.conv_states[0].abs().sum().item() == 0
+    assert slot.has_previous_state[0] is False
+    assert slot.is_initialized is True
+    # Pooled state is always the live decode state, so the layer-level flag
+    # the fused GDN kernels check must stay off.
+    assert slot.record_past is False
+    # float32: the two pools' elements.
+    assert slot.memory_bytes() == (torch.tensor(conv_shape).prod() + torch.tensor(rec_shape).prod()) * 4
+    # The pool starts at the full width; continuous decode narrows it.
+    assert slot.active_width() == 4
+    assert cache.memory_bytes() >= slot.memory_bytes()
+
+
+def test_gdn_pool_copies_prefill_state_into_target_row():
+    cache = _hybrid_cache()
+    hf_slot = _fake_hf_gdn_slot(3)
+    cache.adopt_gdn_pools(4, "cpu", torch.float32)
+    slot = cache.layers[0]
+    slot.copy_state_from(hf_slot, 0, 1)
+
+    assert torch.equal(slot.conv_states[0][1], hf_slot.conv_states[0][0])
+    assert torch.equal(slot.recurrent_states[0][1], hf_slot.recurrent_states[0][0])
+    assert slot.has_previous_state[0] is True
+    # untouched rows stay zero
+    assert slot.conv_states[0][0].abs().sum().item() == 0
+    assert slot.conv_states[0][2].abs().sum().item() == 0
+
+
+def test_gdn_pool_returns_none_state_until_a_prefill_lands():
+    cache = _hybrid_cache()
+    cache.adopt_gdn_pools(2, "cpu", torch.float32)
+
+    assert cache.get_conv_state(0) is None
+    assert cache.get_recurrent_state(0) is None
+    assert cache.has_previous_state(0) is False
+
+    cache.layers[0].copy_state_from(_fake_hf_gdn_slot(1), 0, 0)
+    cache.set_active_width(1)
+    assert cache.get_conv_state(0) is not None
+    assert cache.get_recurrent_state(0) is not None
+
+
+def test_gdn_decode_updates_only_active_pool_rows():
+    """The model's GDN decode path reads get_conv_state and updates it in
+    place (causal_conv1d_update), then writes the recurrent state through
+    update_recurrent_state - both must land on the active pool prefix only,
+    never on retired or not-yet-prefilled rows."""
+    cache = _hybrid_cache()
+    hf_slot = _fake_hf_gdn_slot(3)
+    cache.adopt_gdn_pools(3, "cpu", torch.float32)
+    slot = cache.layers[0]
+    for row in range(3):
+        slot.copy_state_from(hf_slot, row, row)
+    cache.set_active_width(2)
+
+    conv = cache.get_conv_state(0)
+    conv.copy_(torch.full_like(conv, 7.0))  # the in-place update decode performs
+    assert torch.equal(cache.get_conv_state(0), torch.full_like(conv, 7.0))
+
+    cache.update_recurrent_state(torch.full_like(cache.get_recurrent_state(0), 3.0), layer_idx=0)
+    assert torch.equal(cache.get_recurrent_state(0), torch.full_like(cache.get_recurrent_state(0), 3.0))
+    # the retired third row must not pick up the active rows' state
+    cache.set_active_width(3)
+    assert not torch.equal(cache.get_conv_state(0)[2], torch.full_like(cache.get_conv_state(0)[2], 7.0))
+    assert not torch.equal(cache.get_recurrent_state(0)[2], torch.full_like(cache.get_recurrent_state(0)[2], 3.0))
+    assert cache.is_recording_past(0) is False
+
+
+def test_gdn_conv_update_follows_hf_protocol():
+    """The model's GDN forward hands update_conv_state a window and runs the
+    causal conv over the returned tensor: a row with a stored state gets
+    state-plus-window back, a fresh row gets the window alone, and the stored
+    window is left-padded when the window is shorter than the kernel."""
+    cache = _hybrid_cache()
+    cache.adopt_gdn_pools(1, "cpu", torch.float32)
+    conv_shape, _ = hybrid_gdn_state_shapes(_hybrid_config(), 1)
+    conv_dim, kernel = conv_shape[1], conv_shape[2]
+
+    fresh = torch.ones(1, conv_dim, 2, dtype=torch.float32)
+    returned = cache.update_conv_state(fresh, layer_idx=0)
+    assert torch.equal(returned, fresh)
+    # The stored window is left-padded up to the kernel width.
+    stored = cache.get_conv_state(0).clone()
+    assert torch.equal(stored[..., -2:], fresh)
+    assert stored[..., :-2].abs().sum().item() == 0
+
+    window = torch.full((1, conv_dim, 3), 5.0, dtype=torch.float32)
+    returned = cache.update_conv_state(window, layer_idx=0)
+    assert torch.equal(returned, torch.cat([stored, window], dim=-1))
+    assert torch.equal(cache.get_conv_state(0), returned[..., -kernel:])
+
+
+def test_hybrid_cache_compact_moves_gdn_pool_rows_with_kv_rows():
+    cache = _hybrid_cache(batch_size=3)
+    cache.set_write_position(torch.tensor([0, 1, 2], dtype=torch.long))
+    kv = cache.layers[1]
+    kv.lazy_initialization(torch.zeros((3, 1, 1, 2)), torch.zeros((3, 1, 1, 2)))
+    kv.keys[:, 0, 0, 0] = torch.tensor([10.0, 20.0, 30.0])
+    kv.values.copy_(kv.keys)
+    hf_slot = _fake_hf_gdn_slot(3)
+    cache.adopt_gdn_pools(3, "cpu", torch.float32)
+    slot = cache.layers[0]
+    for row in range(3):
+        slot.copy_state_from(hf_slot, row, row)
+
+    cache.compact(torch.tensor([2, 0], dtype=torch.long))
+    cache.set_active_width(2)
+
+    # KV and GDN rows move identically; the retired tail is cleared.
+    assert kv.keys[:2, 0, 0, 0].tolist() == [30.0, 10.0]
+    assert torch.equal(slot.conv_states[0][0], hf_slot.conv_states[0][2])
+    assert torch.equal(slot.conv_states[0][1], hf_slot.conv_states[0][0])
+    assert torch.equal(slot.recurrent_states[0][0], hf_slot.recurrent_states[0][2])
+    assert torch.equal(slot.recurrent_states[0][1], hf_slot.recurrent_states[0][0])
+    cache.set_active_width(3)
+    assert slot.conv_states[0][2].abs().sum().item() == 0
+    assert slot.recurrent_states[0][2].abs().sum().item() == 0
+
+
+def test_hybrid_cache_reset_clears_gdn_pool():
+    cache = _hybrid_cache()
+    hf_slot = _fake_hf_gdn_slot(2)
+    cache.adopt_gdn_pools(2, "cpu", torch.float32)
+    slot = cache.layers[0]
+    slot.copy_state_from(hf_slot, 0, 0)
+
+    cache.reset()
+
+    assert slot.conv_states[0].abs().sum().item() == 0
+    assert slot.recurrent_states[0].abs().sum().item() == 0
+    assert slot.has_previous_state[0] is False
+    # The pool width is cache geometry, not state: it survives the reset so a
+    # captured decode graph keeps serving its width.
+    assert slot.active_width() == 2
+    assert cache.get_conv_state(0) is None
+
+
+def test_hybrid_cache_answers_shared_mask_queries_from_attention_layers():
+    """Mask builders sample shared spans with the default layer_idx, which on a
+    hybrid cache lands on a linear-attention slot. Lengths, shapes and offsets
+    must come from the first attention layer (a slot has no positions of its
+    own), and a direct slot query must stay callable."""
+    cache = _hybrid_cache()
+    cache.set_write_position(torch.tensor([2], dtype=torch.long))
+    cache.layers[1].lazy_initialization(torch.zeros((1, 1, 1, 2)), torch.zeros((1, 1, 1, 2)))
+
+    assert cache.get_query_offset(0) == cache.get_query_offset(1) == 2
+    assert cache.get_max_cache_shape(0) == cache.get_max_cache_shape(1) == 4
+    assert cache.get_seq_length(0) == cache.get_seq_length(1) == 3
+    assert cache.get_mask_sizes(3, layer_idx=0) == cache.get_mask_sizes(3, layer_idx=1)
+    assert cache.layers[0].get_query_offset() == 0
+
+
+def test_hybrid_cache_trim_left_leaves_gdn_pool_untouched():
+    cache = _hybrid_cache()
+    kv = cache.layers[1]
+    kv.lazy_initialization(torch.zeros((1, 1, 1, 1)), torch.zeros((1, 1, 1, 1)))
+    kv.keys[0, 0, :, 0] = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    kv.values.copy_(kv.keys)
+    cache.adopt_gdn_pools(1, "cpu", torch.float32)
+    slot = cache.layers[0]
+    slot.copy_state_from(_fake_hf_gdn_slot(1), 0, 0)
+    conv_before = slot.conv_states[0].clone()
+    rec_before = slot.recurrent_states[0].clone()
+
+    cache.trim_left(1)
+
+    # KV shifts; GDN state carries no positions and must stay put.
+    assert kv.keys[0, 0, :, 0].tolist() == [1.0, 2.0, 3.0, 0.0]
+    assert torch.equal(slot.conv_states[0], conv_before)
+    assert torch.equal(slot.recurrent_states[0], rec_before)

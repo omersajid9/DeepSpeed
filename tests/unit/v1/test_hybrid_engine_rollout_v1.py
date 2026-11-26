@@ -1570,3 +1570,84 @@ def test_paged_rollout_matches_dense_on_every_engine_loop(use_graph_capture, con
         used = cache.block_ids[row, :-(-length // block_size)]
         assert used.numel() and bool((used >= 0).all()), "the row's block chain must be fully allocated"
     assert cache.blocks_in_use > 0
+
+
+def _tiny_qwen3_5(device):
+    """A tiny Qwen3.5-style hybrid model (GDN and full-attention layers), peaked logits."""
+    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+    torch.manual_seed(0)
+    config = Qwen3_5TextConfig(vocab_size=64,
+                               hidden_size=256,
+                               intermediate_size=512,
+                               num_hidden_layers=4,
+                               num_attention_heads=4,
+                               num_key_value_heads=2,
+                               head_dim=64,
+                               layer_types=["linear_attention", "full_attention"] * 2,
+                               linear_num_value_heads=4,
+                               linear_num_key_heads=2,
+                               linear_key_head_dim=32,
+                               linear_value_head_dim=32,
+                               linear_conv_kernel_dim=4,
+                               max_position_embeddings=512,
+                               pad_token_id=0,
+                               eos_token_id=None)
+    model = Qwen3_5ForCausalLM(config)
+    # Peaked distributions, as in _tiny_qwen3: a wrong pool row or a stale KV read has to
+    # change the drawn token, not merely the logits.
+    with torch.no_grad():
+        model.lm_head.weight.mul_(30)
+    model.generation_config.eos_token_id = None
+    return model.to(device=device, dtype=torch.bfloat16).eval()
+
+
+@pytest.mark.parametrize("use_paged_cache, use_graph_capture", [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize("padding", [0, 16])
+def test_hybrid_rollout_matches_generate_on_every_engine_loop(use_paged_cache, use_graph_capture, padding):
+    """Hybrid (GDN) continuous batching must reproduce generate() token for token.
+
+    GDN layers keep per-row conv/recurrent state that no KV block can carry, so the
+    paged KV of the full-attention layers and the state pools have to stay aligned:
+    a stale pool row, a mask that hides the wrong prefix or a padding-offset position
+    error all change the tokens the model draws.
+    """
+    accelerator = get_accelerator()
+    if not accelerator.is_available() or accelerator.device_name() != "cuda":
+        pytest.skip("CUDA is required for hybrid paged rollout coverage")
+    if use_paged_cache and not deepspeed.ops.__compatible_ops__[RaggedOpsBuilder.NAME]:
+        pytest.skip("ragged device ops are not available on this system")
+    if not accelerator.is_bf16_supported():
+        pytest.skip("the blocked-attention kernel needs bf16 or fp16 K/V")
+    if use_graph_capture and not accelerator.is_graph_capture_supported():
+        pytest.skip("graph capture is not supported")
+
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3_5ForCausalLM"):
+        pytest.skip("transformers build has no Qwen3.5 hybrid model")
+
+    device = torch.device(accelerator.device_name())
+    block_size = get_kv_block_size(64)
+    prompt_len = block_size + 32
+    new_tokens = 6
+    cache_len = prompt_len + new_tokens
+    request = _paged_request(batch_size=2, prompt_len=prompt_len, device=device, padding=padding)
+    sampling = SamplingConfig(max_new_tokens=new_tokens, temperature=0.0, continuous_batch_size=2)
+    model = _tiny_qwen3_5(device)
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=-1)
+    with torch.no_grad():
+        expected = model.generate(request.prompt_ids,
+                                  attention_mask=request.prompt_attention_mask,
+                                  max_new_tokens=new_tokens,
+                                  do_sample=False)
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=model),
+                                  tokenizer,
+                                  cfg=HybridEngineRolloutConfig(use_paged_cache=use_paged_cache,
+                                                                paged_block_size=block_size,
+                                                                enable_paged_prefill=use_paged_cache,
+                                                                use_graph_capture=use_graph_capture,
+                                                                continuous_cache_capacity=cache_len))
+    result = rollout.generate(request, sampling)
+
+    assert torch.equal(result.input_ids, expected)

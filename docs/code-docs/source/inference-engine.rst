@@ -370,7 +370,7 @@ allocation and the blocked-attention kernel reads each row through its table, so
 no dense attention mask is built and capacity is not sized worst-case. The cache
 needs an engine-owned decode loop -- continuous batching
 (``SamplingConfig.continuous_batch_size``), the continuous-graph path, or the
-single-batch graph path (``use_graph_capture=True``) -- plus a Qwen3 model, a
+single-batch graph path (``use_graph_capture=True``) -- plus a Qwen3/Qwen3.5 model, a
 CUDA device with compute capability 8.0 or newer, and fp16/bf16 K/V (the
 blocked-attention kernel has no fp32 path, so an fp32 model is rejected at cache
 construction). Generating without one of those loops is refused instead of
@@ -400,12 +400,22 @@ DeepSpeed's blocked-attention kernels. ``get_last_continuous_stats()`` reports
 ``paged_block_size``, ``blocks_in_use``, ``block_utilization``,
 ``prefix_reuse_blocks`` and ``prefix_reuse_tokens`` for the paged path.
 
-The paged cache is scoped to dense attention models. Hybrid models with
-linear-attention (GDN) layers are rejected by continuous batching before the
-cache is built, because those layers keep per-row conv/recurrent state that no
-cache on this path pools yet; they keep working on the non-continuous
-generation paths. Supporting them needs a per-row GDN state pool in the static
-cache plus a hybrid paged cache that holds that state beside the block table.
+Hybrid models with linear-attention (GDN) layers keep a per-row conv/recurrent
+state in place of KV, and continuous batching pools it too: every
+linear-attention slot owns one full-batch state pool (the static cache's
+``adopt_gdn_pools``, or ``HybridPagedAttentionCache`` inside the paged cache,
+which holds the paged KV of the full-attention layers beside the pools). A
+prefill copies each admitted row's state into its pool row, retires compact the
+pool rows together with the KV rows, and the decode forward reads and writes
+only the active prefix, so the model's in-place GDN updates land on the running
+rows. The capture warmups run the model for real, so the live state is
+snapshotted across a graph capture and restored before the first replay. On the
+paged path, hybrid runs require ``enable_paged_prefill=True`` (the paged prefill
+builds the state) and reject ``enable_prefix_reuse`` and
+``enable_cache_trimming``, which would desync the state from the KV.
+``HybridPagedAttentionCache`` also carries the Qwen3.5 attention forward
+(sigmoid attention gate and partial RoPE), so the paged cache covers both Qwen3
+and Qwen3.5 models.
 
 OPSD response-token utilities
 -----------------------------

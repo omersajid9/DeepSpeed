@@ -356,6 +356,52 @@ def test_static_graph_rejects_flash_attention(graph_capture_accelerator):
         rollout.generate(request, SamplingConfig(max_new_tokens=2, temperature=0))
 
 
+def _hybrid_engine():
+    engine = _make_engine()
+    engine.module.config = SimpleNamespace(layer_types=["linear_attention", "full_attention"])
+    return engine
+
+
+def test_continuous_generation_gates_hybrid_models_on_state_pool_options():
+    # GDN state lives in the static cache's state pools and the paged cache's
+    # row pools. The static path accepts hybrid models; the paged path must
+    # prefill through the paged path to build the states, and must not
+    # invalidate the state/KV alignment (prefix reuse, trimming).
+    rollout = HybridEngineRollout(_hybrid_engine(), _make_tokenizer())
+    request = RolloutRequest(
+        prompt_ids=torch.tensor([[0, 1, 2]]),
+        prompt_attention_mask=torch.tensor([[0, 1, 1]]),
+    )
+    sampling = SamplingConfig(max_new_tokens=2, temperature=0, continuous_batch_size=1)
+
+    # The static path accepts hybrid models.
+    rollout._validate_continuous_inputs(request, sampling, 1)
+    rollout._validate_continuous_graph_options(3, sampling)
+
+    rollout.use_paged_cache = True
+    # Without the paged prefill the GDN states never reach the pools.
+    with pytest.raises(ValueError, match="enable_paged_prefill=True"):
+        rollout._validate_continuous_inputs(request, sampling, 1)
+    with pytest.raises(ValueError, match="enable_paged_prefill=True"):
+        rollout._validate_continuous_graph_options(3, sampling)
+
+    rollout.enable_paged_prefill = True
+    rollout._validate_continuous_inputs(request, sampling, 1)
+    rollout._validate_continuous_graph_options(3, sampling)
+
+    rollout.enable_prefix_reuse = True
+    with pytest.raises(ValueError, match="prefix reuse does not support hybrid"):
+        rollout._validate_continuous_inputs(request, sampling, 1)
+    with pytest.raises(ValueError, match="prefix reuse does not support hybrid"):
+        rollout._validate_continuous_graph_options(3, sampling)
+    rollout.enable_prefix_reuse = False
+    rollout.enable_cache_trimming = True
+    with pytest.raises(ValueError, match="cache trimming does not support hybrid"):
+        rollout._validate_continuous_inputs(request, sampling, 1)
+    with pytest.raises(ValueError, match="cache trimming does not support hybrid"):
+        rollout._validate_continuous_graph_options(3, sampling)
+
+
 def test_continuous_graph_rejects_flash_attention(graph_capture_accelerator):
     engine = _make_engine()
     engine.module.config = SimpleNamespace(_attn_implementation="flash_attention_2")
@@ -435,6 +481,72 @@ def test_continuous_generation_routes_graph_capture_to_fixed_capacity_path(graph
     assert len(requests) == request.prompt_ids.shape[0]
     assert captured_sampling is sampling
     assert max_batch_size == 4
+
+
+class _AdvancingGDNCache:
+    """Hybrid-shaped cache whose GDN state the decode forward advances in place."""
+
+    has_gdn_layers = True
+
+    def __init__(self, width=2):
+        self.conv = torch.zeros(width, 3, 4)
+        self.recurrent = torch.zeros(width, 5, 3, 4)
+        self._layers = [
+            SimpleNamespace(is_initialized=True, conv_states={0: self.conv}, recurrent_states={0: self.recurrent}),
+        ]
+
+    @property
+    def layers(self):
+        return self._layers
+
+
+class _AdvancingDecodeModule(torch.nn.Module):
+    """Decode forward that advances GDN state the way the fused decode kernels do."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(2, 2))
+        self.calls = 0
+
+    def forward(self, input_ids, past_key_values=None, **_kwargs):
+        self.calls += 1
+        for layer in past_key_values.layers:
+            layer.conv_states[0].add_(1.0)
+            layer.recurrent_states[0].add_(1.0)
+        return SimpleNamespace(logits=torch.zeros((input_ids.shape[0], 1, 8)))
+
+
+@patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
+def test_graph_capture_restores_gdn_state_advanced_by_its_warmups(mock_get_accelerator):
+    """Capture runs real forwards; the live GDN state must survive them unchanged.
+
+    The warmup and capture forwards run the model against the live cache, and a
+    hybrid decode advances conv/recurrent state in place. Without the snapshot the
+    first replay would start from a state that already consumed the decode token.
+    """
+    stream = MagicMock()
+    accelerator = mock_get_accelerator.return_value
+    accelerator.Stream.return_value = stream
+    accelerator.current_stream.return_value = stream
+    accelerator.stream.side_effect = lambda _stream: nullcontext()
+    accelerator.capture_to_graph.side_effect = lambda _graph: nullcontext()
+
+    cache = _AdvancingGDNCache()
+    module = _AdvancingDecodeModule()
+    static_input = torch.zeros((2, 1), dtype=torch.long)
+    static_attention = torch.zeros((2, 6), dtype=torch.long)
+    static_write_positions = torch.zeros(2, dtype=torch.long)
+    static_cache_position = torch.tensor([5], dtype=torch.long)
+    static_position_ids = torch.zeros((2, 1), dtype=torch.long)
+
+    HybridEngineRollout._capture_continuous_graph(module, cache, static_input, static_attention,
+                                                  static_write_positions, static_cache_position, static_position_ids)
+
+    # Four real forwards ran (three warmups plus the capture), and the state
+    # they advanced came back unchanged.
+    assert module.calls == 4
+    assert torch.equal(cache.conv, torch.zeros_like(cache.conv))
+    assert torch.equal(cache.recurrent, torch.zeros_like(cache.recurrent))
 
 
 @patch("deepspeed.runtime.rollout.hybrid_engine_rollout.get_accelerator")
@@ -554,6 +666,9 @@ def test_continuous_graph_state_survives_in_place_weight_updates():
             self.reset_calls = 0
 
         def set_write_position(self, _write_position):
+            return None
+
+        def adopt_gdn_pools(self, _batch_size, _device, _dtype):
             return None
 
         def reset(self):
@@ -2467,6 +2582,60 @@ def test_continuous_opt_matches_eager_with_static_cache(adaptive_prefill):
                               SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=1))
     assert torch.equal(result.input_ids, expected)
     assert result.attention_mask[:, :3].tolist() == mask.tolist()
+
+
+def _make_small_hybrid():
+    """A tiny Qwen3.5-style model: GDN (linear-attention) and full-attention layers."""
+    from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+    torch.manual_seed(8497)
+    config = Qwen3_5TextConfig(vocab_size=32,
+                               hidden_size=32,
+                               intermediate_size=64,
+                               num_hidden_layers=4,
+                               num_attention_heads=4,
+                               num_key_value_heads=2,
+                               head_dim=8,
+                               layer_types=["linear_attention", "full_attention"] * 2,
+                               linear_num_value_heads=2,
+                               linear_num_key_heads=1,
+                               linear_key_head_dim=4,
+                               linear_value_head_dim=4,
+                               linear_conv_kernel_dim=4,
+                               max_position_embeddings=64,
+                               pad_token_id=0,
+                               eos_token_id=None,
+                               attn_implementation="sdpa")
+    return Qwen3_5ForCausalLM(config).eval()
+
+
+@pytest.mark.parametrize("continuous_batch_size", [1, 2])
+def test_continuous_generation_matches_generate_with_hybrid_static_cache(continuous_batch_size):
+    """Hybrid (GDN) continuous batching must reproduce generate() token for token.
+
+    The pooled per-row GDN state, the per-type attention masks and the prefill
+    state copies have to keep each row's recurrence independent, including when
+    only one row fits at a time and the cache resets between waves.
+    """
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3_5ForCausalLM"):
+        pytest.skip("transformers build has no Qwen3.5 hybrid model")
+    from deepspeed.accelerator import get_accelerator
+
+    model = _make_small_hybrid().to(get_accelerator().device_name())
+    # The second row is left-padded, so its prompt starts at column zero of the
+    # paged-... dense layout with a shifted RoPE offset.
+    prompt = torch.tensor([[1, 4, 5, 6], [0, 4, 5, 6]], device=next(model.parameters()).device)
+    mask = prompt.ne(0).long()
+    with torch.no_grad():
+        expected = model.generate(prompt, attention_mask=mask, max_new_tokens=3, do_sample=False)
+
+    rollout = HybridEngineRollout(SimpleNamespace(module=model), SimpleNamespace(pad_token_id=0, eos_token_id=None))
+    result = rollout.generate(
+        RolloutRequest(prompt, mask),
+        SamplingConfig(max_new_tokens=3, temperature=0, continuous_batch_size=continuous_batch_size))
+
+    assert torch.equal(result.input_ids, expected)
 
 
 @pytest.mark.parametrize("name,value", [

@@ -768,6 +768,8 @@ class HybridEngineRollout(RolloutEngine):
         else:
             # Layers are sized by the first prefill because AutoTP shards KV heads per rank.
             cache = DeepSpeedStaticCache(module.config, max_cache_len=max_cache_len)
+            # Hybrid caches keep per-row GDN state in pools (no-op otherwise).
+            cache.adopt_gdn_pools(max_batch_size, device, model_dtype)
         write_positions = torch.full((max_batch_size, ), -1, dtype=torch.long, device=device)
         cache.set_write_position(write_positions)
         attention_mask = torch.zeros((max_batch_size, max_cache_len), dtype=torch.long, device=device)
@@ -902,6 +904,9 @@ class HybridEngineRollout(RolloutEngine):
                     cache.set_active_rows(active_rows)
                     attention_mask[active_rows, row_positions] = 1
                     model_attention_mask = {"full_attention": None, "sliding_attention": None}
+                    if getattr(cache, "has_gdn_layers", False):
+                        # The model indexes its per-layer mask dict by layer type.
+                        model_attention_mask["linear_attention"] = None
                     model_cache_position = row_positions
                     position_ids = row_positions.unsqueeze(1)
                 else:
@@ -915,6 +920,14 @@ class HybridEngineRollout(RolloutEngine):
                     else:
                         position_ids = attention_mask[:survivor_count, :cache_position].sum(dim=1, keepdim=True)
                     attention_mask[:survivor_count, cache_position] = 1
+                    if cache.has_gdn_layers:
+                        # Hybrid models keep one state per row, so the decode
+                        # forward runs on the active prefix only. The plain
+                        # mask stays a tensor: a dict is taken verbatim by the
+                        # model's per-layer mask mapping, which then expects
+                        # prepared masks, while the 2-D mask lets the model
+                        # build the full- and linear-attention masks itself.
+                        cache.set_active_width(survivor_count)
                     model_attention_mask = attention_mask[:survivor_count]
                     model_cache_position = torch.tensor([cache_position], dtype=torch.long, device=device)
                 decode_start = self._profile_start(profile)
@@ -1132,7 +1145,7 @@ class HybridEngineRollout(RolloutEngine):
                             module,
                             cache,
                             static_input,
-                            self._graph_attention_mask(static_causal_attention),
+                            self._graph_attention_mask(cache, static_causal_attention),
                             static_write_positions,
                             state.static_cache_position,
                             static_position_ids,
@@ -1232,6 +1245,7 @@ class HybridEngineRollout(RolloutEngine):
         return output
 
     def _validate_continuous_graph_options(self, prompt_len, sampling):
+        self._validate_hybrid_continuous_options()
         if self.align_decode_fronts and not self.adaptive_prefill:
             raise ValueError("continuous graph capture does not support aligned decode fronts")
         if self.enable_cache_trimming:
@@ -1239,6 +1253,30 @@ class HybridEngineRollout(RolloutEngine):
         if (self.continuous_cache_capacity is not None
                 and self.continuous_cache_capacity < prompt_len + sampling.max_new_tokens):
             raise ValueError("continuous_cache_capacity must fit the prompt and all generated tokens")
+
+    def _validate_hybrid_continuous_options(self):
+        """Hybrid models keep per-row GDN state in state pools (the static
+        cache's layer slots, the paged cache's row pools). The paged path must
+        build that state during its own prefill and must not invalidate the
+        state/KV alignment, so unsupported combinations fail up front with a
+        clear message instead of crashing mid-decode."""
+        config = getattr(self.engine.module, "config", None)
+        text_config = getattr(config, "text_config", config)
+        if "linear_attention" not in (getattr(text_config, "layer_types", None) or []):
+            return
+        if self.use_paged_cache:
+            # GDN state lives in per-row pools, not KV blocks: paged hybrid
+            # runs must prefill through the paged path (states write straight
+            # into the pools) and must not invalidate the state/KV alignment.
+            if not self.enable_paged_prefill:
+                raise ValueError("paged cache with hybrid models requires enable_paged_prefill=True: "
+                                 "GDN state is built during the paged prefill")
+            if self.enable_prefix_reuse:
+                raise ValueError("prefix reuse does not support hybrid models yet: paged blocks carry "
+                                 "no GDN state checkpoints, so a reused prefix would decode from stale state")
+            if self.enable_cache_trimming:
+                raise ValueError("cache trimming does not support hybrid models yet: GDN state cannot "
+                                 "drop the trimmed prefix tokens")
 
     def _get_continuous_graph_state(self,
                                     module,
@@ -1266,6 +1304,8 @@ class HybridEngineRollout(RolloutEngine):
             else:
                 # Capture sizes the layers from the model's local KV tensors.
                 cache = cache_type(module.config, max_cache_len=max_cache_len)
+                # GDN pools must exist before the first forward over the decode cache.
+                cache.adopt_gdn_pools(max_batch_size, device, model_dtype)
             static_input = torch.zeros((max_batch_size, 1), dtype=torch.long, device=device)
             static_attention = torch.zeros((max_batch_size, max_cache_len), dtype=torch.long, device=device)
             static_causal_attention = torch.zeros((max_batch_size, 1, 1, max_cache_len),
@@ -1291,7 +1331,7 @@ class HybridEngineRollout(RolloutEngine):
                         module,
                         cache,
                         static_input,
-                        self._graph_attention_mask(static_causal_attention),
+                        self._graph_attention_mask(cache, static_causal_attention),
                         static_write_positions,
                         static_cache_position,
                         static_position_ids,
@@ -1414,14 +1454,51 @@ class HybridEngineRollout(RolloutEngine):
         static_causal_attention.neg_().add_(1).mul_(torch.finfo(static_causal_attention.dtype).min)
 
     @staticmethod
+    def _snapshot_gdn_state(cache) -> list:
+        """Clone the live GDN conv/recurrent state a capture is about to advance.
+
+        Warmup and capture forwards run the model for real. For dense/paged KV that is
+        harmless (they rewrite the same columns with the same values), but a hybrid
+        model's GDN layers advance conv/recurrent state in place, so without a snapshot
+        the first replay would start from a state that already consumed the decode
+        token. Pure-attention caches expose no GDN state and cost nothing.
+        """
+        snapshots = []
+        # A cache without a per-layer view has no GDN state to protect.
+        for layer in getattr(cache, "layers", None) or []:
+            conv_states = getattr(layer, "conv_states", None)
+            recurrent_states = getattr(layer, "recurrent_states", None)
+            if not isinstance(conv_states, dict):
+                continue
+            recurrent = recurrent_states.get(0) if isinstance(recurrent_states, dict) else None
+            for state in (conv_states.get(0), recurrent):
+                if state is not None:
+                    snapshots.append((state, state.clone()))
+        return snapshots
+
+    @staticmethod
+    def _restore_gdn_state(snapshots) -> None:
+        for state, saved in snapshots:
+            state.copy_(saved)
+
+    @staticmethod
     def _capture_continuous_graph(module, cache, static_input, static_attention, static_write_positions,
                                   static_cache_position, static_position_ids):
-        """Capture one fixed-capacity decode forward and return its static logits."""
+        """Capture one fixed-capacity decode forward and return its static logits.
+
+        The warmup and capture forwards run the model for real against the live cache,
+        so the caller has filled the buffers the next replay will use. Dense/paged KV
+        writers rewrite the same columns with the same values, but a hybrid model's GDN
+        layers advance conv/recurrent state in place: the live state is snapshotted
+        across the capture and restored before returning, also for a capture that
+        raises, so the first replay starts from the state prefill produced.
+        """
         accelerator = get_accelerator()
         saved_pre = dict(module._forward_pre_hooks)
         saved_post = dict(module._forward_hooks)
         module._forward_pre_hooks.clear()
         module._forward_hooks.clear()
+        gdn_snapshot = HybridEngineRollout._snapshot_gdn_state(cache)
         try:
             if not all(layer.is_initialized for layer in cache.layers):
                 # Allocate uninitialized KV layers on the current stream, not the warmup stream.
@@ -1463,6 +1540,7 @@ class HybridEngineRollout(RolloutEngine):
         finally:
             module._forward_pre_hooks.update(saved_pre)
             module._forward_hooks.update(saved_post)
+            HybridEngineRollout._restore_gdn_state(gdn_snapshot)
         return graph, output.logits
 
     @staticmethod
@@ -1514,19 +1592,12 @@ class HybridEngineRollout(RolloutEngine):
             raise ValueError("max_batch_size must be positive")
         if self.use_shared_prefill:
             raise ValueError("continuous batching does not support shared prompt prefill")
+        self._validate_hybrid_continuous_options()
         if self.use_paged_cache:
             if self.align_decode_fronts or self.adaptive_prefill:
                 raise ValueError("paged cache does not support aligned decode fronts yet")
             if self.enable_cache_trimming:
                 raise ValueError("paged cache only supports block-aligned trimming")
-        # Hybrid models: GDN layers keep per-row conv/recurrent state that
-        # the continuous-batching cache does not yet scatter or compact, so
-        # a run would crash on an unbound pass-through slot mid-decode. Fail
-        # with a clear message up front instead.
-        config = getattr(self.engine.module, "config", None)
-        text_config = getattr(config, "text_config", config)
-        if "linear_attention" in (getattr(text_config, "layer_types", None) or []):
-            raise ValueError("continuous batching does not yet support hybrid models with linear-attention layers")
 
         if sampling.max_new_tokens <= 0:
             raise ValueError("max_new_tokens must be positive")
@@ -1569,6 +1640,8 @@ class HybridEngineRollout(RolloutEngine):
                             generation_config=None):
         if not update.admitted:
             return {}
+
+        from deepspeed.utils.static_cache import DSStaticGDNSlot
 
         if target_slots is None:
             target_slots = update.admitted_slots
@@ -1629,6 +1702,14 @@ class HybridEngineRollout(RolloutEngine):
                 if cache_start < 0:
                     raise ValueError("continuous batching prompt does not fit behind the decode front")
                 for layer_idx in range(self._cache_layer_count(prefill_cache)):
+                    target_layer = cache.layers[layer_idx]
+                    if isinstance(target_layer, DSStaticGDNSlot):
+                        # GDN layers carry no KV: move each admitted row's
+                        # prefilled conv/recurrent state into the pool.
+                        hf_slot = prefill_cache.layers[layer_idx]
+                        for source_row, target_row in enumerate(target_slots):
+                            target_layer.copy_state_from(hf_slot, source_row, target_row)
+                        continue
                     prefill_keys, prefill_values = self._cache_layer_tensors(prefill_cache, layer_idx)
                     target_layer = self._continuous_cache_layer(cache, layer_idx, prefill_keys, prefill_values,
                                                                 attention_mask.shape[0])
@@ -1684,6 +1765,13 @@ class HybridEngineRollout(RolloutEngine):
                     raise ValueError("continuous batching prompt does not fit behind the decode front")
                 admitted_tokens[item.request_id] = prefill_tokens[source_row:source_row + 1]
                 for layer_idx in range(self._cache_layer_count(prefill_cache)):
+                    target_layer = cache.layers[layer_idx]
+                    if isinstance(target_layer, DSStaticGDNSlot):
+                        # GDN layers carry no KV: move this row's prefilled
+                        # conv/recurrent state into the pool.
+                        hf_slot = prefill_cache.layers[layer_idx]
+                        target_layer.copy_state_from(hf_slot, source_row, target_row)
+                        continue
                     keys, values = self._cache_layer_tensors(prefill_cache, layer_idx)
                     target_layer = self._continuous_cache_layer(cache, layer_idx, keys, values,
                                                                 attention_mask.shape[0])
@@ -1702,9 +1790,17 @@ class HybridEngineRollout(RolloutEngine):
         return cache.memory_bytes() + attention_mask.nbytes + write_positions.nbytes
 
     def _create_paged_cache(self, module, max_batch_size, max_cache_len, device, model_dtype):
-        """Build the block-table cache both continuous paths share."""
-        from deepspeed.runtime.rollout.paged_cache import PagedAttentionCache
-        return PagedAttentionCache(
+        """Build the block-table cache both continuous paths share.
+
+        Hybrid models get the asymmetric cache (paged KV for the
+        full-attention layers plus per-row GDN state pools); pure-attention
+        models keep the plain paged cache.
+        """
+        from deepspeed.runtime.rollout.paged_cache import HybridPagedAttentionCache, PagedAttentionCache
+        text_config = getattr(module.config, "text_config", module.config)
+        layer_types = getattr(text_config, "layer_types", None) or []
+        cache_cls = HybridPagedAttentionCache if "linear_attention" in layer_types else PagedAttentionCache
+        return cache_cls(
             module.config,
             batch_size=max_batch_size,
             max_cache_len=max_cache_len,
@@ -1762,6 +1858,11 @@ class HybridEngineRollout(RolloutEngine):
             raise TypeError("paged prefill requires a PagedAttentionCache")
         cache.set_eager_mode()
         paged_attention = {"full_attention": None, "sliding_attention": None}
+        if getattr(cache, "has_gdn_layers", False):
+            # The model indexes its per-layer mask dict by layer type; the GDN
+            # layers take the position-free entry (prompts are left-stripped,
+            # so there is no padding to mask).
+            paged_attention["linear_attention"] = None
         tokens = {}
         for request_id, target_slot in zip(admitted_ids, target_slots):
             request = request_by_id[request_id]
@@ -1782,6 +1883,12 @@ class HybridEngineRollout(RolloutEngine):
                 cache.prefix_reuse_tokens += start
             elif not cache.graph_safe:
                 cache.clear_row(target_slot)
+            if getattr(cache, "has_gdn_layers", False):
+                # The row's KV blocks are rewritten from column zero, so its
+                # GDN state starts empty too; the prefill rebuilds it while
+                # recording is on (fresh conv reads see no previous state).
+                cache.begin_prefill_row(target_slot)
+                cache.set_recording(True)
             write_positions[target_slot] = start
             cache.set_write_position(write_positions)
             cache.set_active_rows([target_slot])
@@ -1800,6 +1907,8 @@ class HybridEngineRollout(RolloutEngine):
             self._profile_end(profile, "prefill_forward_ms", forward_start, count="num_prefill_forwards")
             if prefix_enabled:
                 cache.register_prefix(prompt_hashes, target_slot, len(prompt_hashes))
+            if getattr(cache, "has_gdn_layers", False):
+                cache.set_recording(False)
             first_token = self._continuous_next_tokens(
                 output.logits[:, -1, :],
                 [request_id],
@@ -1827,10 +1936,21 @@ class HybridEngineRollout(RolloutEngine):
         else:
             cache.update_graph_atoms()
 
-    def _graph_attention_mask(self, static_causal_attention):
-        """Paged decode passes a dict mask so Qwen skips the dense causal-mask build."""
+    def _graph_attention_mask(self, cache, static_causal_attention):
+        """Paged decode passes a dict mask so Qwen skips the dense causal-mask build.
+
+        On the captured paths a hybrid model takes the per-type dict: its GDN
+        layers read the position-free None entry, the full-attention layers a
+        prepared mask (None on the paged path, where SDPA applies its own
+        causal masking)."""
         if self.use_paged_cache:
-            return {"full_attention": None, "sliding_attention": None}
+            mask = {"full_attention": None, "sliding_attention": None}
+            if getattr(cache, "has_gdn_layers", False):
+                # The model indexes its per-layer mask dict by layer type.
+                mask["linear_attention"] = None
+            return mask
+        if getattr(cache, "has_gdn_layers", False):
+            return {"full_attention": static_causal_attention, "linear_attention": None}
         return static_causal_attention
 
     @staticmethod
@@ -2755,16 +2875,10 @@ class HybridEngineRollout(RolloutEngine):
         # Snapshot the GDN states right after prefill: the warmup forwards
         # advance conv/recurrent states by extra steps, so they must be
         # restored before capture or every replay starts from corrupted state.
-        gdn_snapshot = []
-        for ds_layer in ds_cache.layers:
-            if type(ds_layer).__name__ == "DSStaticGDNSlot":
-                cs, rs = ds_layer.conv_states[0], ds_layer.recurrent_states[0]
-                gdn_snapshot.append((cs, rs, cs.clone(), rs.clone()))
+        gdn_snapshot = self._snapshot_gdn_state(ds_cache)
 
         def restore_gdn_states():
-            for cs, rs, cs0, rs0 in gdn_snapshot:
-                cs.copy_(cs0)
-                rs.copy_(rs0)
+            self._restore_gdn_state(gdn_snapshot)
 
         # Remove forward hooks (they synchronize — illegal during graph capture)
         saved_pre = dict(module._forward_pre_hooks)
